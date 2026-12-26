@@ -1,0 +1,340 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny all reads and writes by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -----------------------------------------------------------------------
+    // Global Hardened Helpers
+    // -----------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDateString(val) {
+      return val is string
+        && val.size() <= 32
+        && val.matches('^$|^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isValidLabels(labels) {
+      return labels is list
+        && labels.size() <= 10
+        && (labels.size() == 0 || (labels[0] is string && labels[0].size() <= 32));
+    }
+
+    // -----------------------------------------------------------------------
+    // Validation Blueprints (called on both create and update)
+    // -----------------------------------------------------------------------
+    function isValidUserProfile(data) {
+      return data.uid is string
+        && data.uid.size() >= 1
+        && data.uid.size() <= 128
+        && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.uid == request.auth.uid
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 80
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && data.theme in ['light', 'dark', 'system']
+        && data.notificationsEnabled is bool
+        && data.emailAlerts is bool
+        && (!('seededDefaults' in data) || data.seededDefaults is bool)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTask(data) {
+      return data.id is string
+        && data.id.size() >= 1
+        && data.id.size() <= 128
+        && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.userId is string
+        && data.userId.size() >= 1
+        && data.userId.size() <= 128
+        && data.userId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.userId == request.auth.uid
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 160
+        && data.description is string
+        && data.description.size() <= 4000
+        && data.status in ['todo', 'in_progress', 'completed']
+        && data.priority in ['low', 'medium', 'high', 'urgent']
+        && data.category is string
+        && data.category.size() <= 64
+        && isValidLabels(data.labels)
+        && isValidDateString(data.startDate)
+        && isValidDateString(data.dueDate)
+        && (!('completedAt' in data) || data.completedAt == null || data.completedAt is timestamp)
+        && data.order is number
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCategory(data) {
+      return data.id is string
+        && data.id.size() >= 1
+        && data.id.size() <= 128
+        && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.userId is string
+        && data.userId.size() >= 1
+        && data.userId.size() <= 128
+        && data.userId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.userId == request.auth.uid
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 40
+        && data.color is string
+        && data.color.size() == 7
+        && data.color.matches('^#[0-9a-fA-F]{6}$')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.id is string
+        && data.id.size() >= 1
+        && data.id.size() <= 128
+        && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.userId is string
+        && data.userId.size() >= 1
+        && data.userId.size() <= 128
+        && data.userId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.userId == request.auth.uid
+        && data.taskId is string
+        && data.taskId.size() <= 128
+        && data.taskId.matches('^$|^[a-zA-Z0-9_\\-]+$')
+        && data.type in ['deadline', 'overdue', 'completed', 'system']
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 160
+        && data.message is string
+        && data.message.size() <= 500
+        && data.read is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // -----------------------------------------------------------------------
+    // /users/{userId} — PII isolated strictly to owning user; no list access
+    // -----------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && incoming().keys().hasAll([
+          'uid', 'displayName', 'email', 'theme',
+          'notificationsEnabled', 'emailAlerts', 'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'uid', 'displayName', 'email', 'photoURL', 'theme',
+          'notificationsEnabled', 'emailAlerts', 'seededDefaults', 'createdAt', 'updatedAt'
+        ])
+        && isValidUserProfile(incoming())
+        && incoming().uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Update profile details & preferences
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'photoURL', 'email', 'theme',
+            'notificationsEnabled', 'emailAlerts', 'updatedAt'
+          ]) ||
+          // Action: Record starter category seeding flag
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'seededDefaults', 'updatedAt'
+          ])
+        );
+
+      allow delete: if false;
+    }
+
+    // -----------------------------------------------------------------------
+    // /tasks/{taskId} — User-scoped tasks
+    // -----------------------------------------------------------------------
+    match /tasks/{taskId} {
+      allow get: if isSignedIn()
+        && isValidId(taskId)
+        && isOwner(existing().userId);
+
+      allow list: if isSignedIn()
+        && existing().userId == request.auth.uid;
+
+      allow create: if isVerified()
+        && isValidId(taskId)
+        && incoming().keys().hasAll([
+          'id', 'userId', 'title', 'description', 'status', 'priority',
+          'category', 'labels', 'startDate', 'dueDate', 'order', 'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'id', 'userId', 'title', 'description', 'status', 'priority',
+          'category', 'labels', 'startDate', 'dueDate', 'completedAt',
+          'order', 'createdAt', 'updatedAt'
+        ])
+        && isValidTask(incoming())
+        && incoming().id == taskId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          !('completedAt' in incoming())
+          || incoming().completedAt == null
+          || incoming().completedAt == request.time
+        );
+
+      allow update: if isVerified()
+        && isValidId(taskId)
+        && isOwner(existing().userId)
+        && isValidTask(incoming())
+        && incoming().id == existing().id
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          !('completedAt' in incoming())
+          || incoming().completedAt == existing().completedAt
+          || incoming().completedAt == null
+          || incoming().completedAt == request.time
+        )
+        && (
+          // Action: Kanban drag-and-drop / quick status transition (including reopen)
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'completedAt', 'order', 'updatedAt'
+          ]) ||
+          // Action: Full task edit via TaskModal
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'description', 'status', 'priority', 'category',
+            'labels', 'startDate', 'dueDate', 'completedAt', 'order', 'updatedAt'
+          ])
+        );
+
+      allow delete: if isVerified()
+        && isValidId(taskId)
+        && isOwner(existing().userId);
+    }
+
+    // -----------------------------------------------------------------------
+    // /categories/{categoryId} — User-scoped custom categories
+    // -----------------------------------------------------------------------
+    match /categories/{categoryId} {
+      allow get: if isSignedIn()
+        && isValidId(categoryId)
+        && isOwner(existing().userId);
+
+      allow list: if isSignedIn()
+        && existing().userId == request.auth.uid;
+
+      allow create: if isVerified()
+        && isValidId(categoryId)
+        && incoming().keys().hasAll([
+          'id', 'userId', 'name', 'color', 'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'id', 'userId', 'name', 'color', 'createdAt', 'updatedAt'
+        ])
+        && isValidCategory(incoming())
+        && incoming().id == categoryId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(categoryId)
+        && isOwner(existing().userId)
+        && isValidCategory(incoming())
+        && incoming().id == existing().id
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'color', 'updatedAt'
+        ]);
+
+      allow delete: if isVerified()
+        && isValidId(categoryId)
+        && isOwner(existing().userId);
+    }
+
+    // -----------------------------------------------------------------------
+    // /notifications/{notificationId} — User-scoped notifications
+    // -----------------------------------------------------------------------
+    match /notifications/{notificationId} {
+      allow get: if isSignedIn()
+        && isValidId(notificationId)
+        && isOwner(existing().userId);
+
+      allow list: if isSignedIn()
+        && existing().userId == request.auth.uid;
+
+      allow create: if isVerified()
+        && isValidId(notificationId)
+        && incoming().keys().hasAll([
+          'id', 'userId', 'taskId', 'type', 'title', 'message',
+          'read', 'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'id', 'userId', 'taskId', 'type', 'title', 'message',
+          'read', 'createdAt', 'updatedAt'
+        ])
+        && isValidNotification(incoming())
+        && incoming().id == notificationId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(notificationId)
+        && isOwner(existing().userId)
+        && isValidNotification(incoming())
+        && incoming().id == existing().id
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'read', 'updatedAt'
+        ]);
+
+      allow delete: if isVerified()
+        && isValidId(notificationId)
+        && isOwner(existing().userId);
+    }
+  }
+}
